@@ -135,6 +135,8 @@ class TimelineClip(BaseModel):
     text_y: float = Field(default=0.72, ge=0, le=1)
     requires_verified_lipsync: bool = False
     lipsync_verified: bool = False
+    character_reference_id: UUID | None = None
+    character_approval_id: UUID | None = None
 
     @model_validator(mode="after")
     def valid_trim_range(self) -> "TimelineClip":
@@ -145,6 +147,10 @@ class TimelineClip(BaseModel):
                 raise ValueError("Title and branding cards require title text.")
         if self.requires_verified_lipsync and self.media_id and not self.lipsync_verified:
             raise ValueError("This scene accepts only explicitly verified lip-sync footage.")
+        if bool(self.character_reference_id) != bool(self.character_approval_id):
+            raise ValueError("Character reference and approval IDs must be supplied together.")
+        if self.character_approval_id and not self.media_id:
+            raise ValueError("Character approval can be attached only to assigned media.")
         return self
 
 
@@ -264,13 +270,36 @@ class TimelineExportResponse(BaseModel):
     error: str | None = None
 
 
+class CharacterMediaApprovalDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    media_id: UUID
+    source: Literal["generated", "imported"]
+    facial_features_match: bool
+    clothing_match: bool
+    colors_match: bool
+    body_proportions_match: bool
+    original_preserved: bool
+    notes: str = Field(default="", max_length=1200)
+
+
+class CharacterMediaApprovalRecord(CharacterMediaApprovalDraft):
+    approval_id: UUID
+    reference_revision: int = Field(ge=1)
+    approved: bool
+    reviewed_at: datetime
+
+
 class CharacterReferenceDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["1.0", "1.1"] = "1.1"
     name: str = Field(min_length=1, max_length=120)
+    character_type: Literal["human", "cartoon", "anthropomorphic"] = "cartoon"
     visual_description: str = Field(min_length=1, max_length=1200)
+    facial_features: str = Field(default="", max_length=800)
     clothing_accessories: str = Field(default="", max_length=800)
+    color_palette: str = Field(default="", max_length=800)
+    body_proportions: str = Field(default="", max_length=800)
     notes: str = Field(default="", max_length=1200)
     image_media_ids: list[UUID] = Field(default_factory=list, max_length=20)
 
@@ -285,6 +314,8 @@ class CharacterReferenceRecord(CharacterReferenceDraft):
     reference_id: UUID
     created_at: datetime
     updated_at: datetime
+    revision: int = Field(default=1, ge=1)
+    media_approvals: list[CharacterMediaApprovalRecord] = Field(default_factory=list, max_length=500)
 
 
 class CharacterReferenceSummary(BaseModel):
@@ -292,7 +323,9 @@ class CharacterReferenceSummary(BaseModel):
 
     reference_id: UUID
     name: str
+    character_type: Literal["human", "cartoon", "anthropomorphic"]
     image_count: int = Field(ge=0)
+    approved_media_count: int = Field(ge=0)
     updated_at: datetime
 
 

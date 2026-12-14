@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 
 from app.config import settings
 from app.services.timeline.contracts import (
+    CharacterMediaApprovalDraft,
     CharacterReferenceDraft,
     CharacterReferenceList,
     CharacterReferenceRecord,
@@ -25,6 +26,7 @@ from app.services.timeline.contracts import (
     TimelineSceneType,
 )
 from app.services.timeline.characters import (
+    CharacterApprovalNotFound,
     CharacterReferenceError,
     CharacterReferenceNotFound,
     CharacterReferenceStore,
@@ -127,6 +129,8 @@ def _character_http_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, CorruptCharacterReference):
         return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, CharacterApprovalNotFound):
+        return HTTPException(status_code=409, detail=str(exc))
     return HTTPException(status_code=500, detail="Character reference operation failed.")
 
 
@@ -134,15 +138,23 @@ CHARACTER_TEMPLATES = [
     {
         "template_id": "sheru-bhai",
         "name": "Sheru Bhai",
+        "character_type": "anthropomorphic",
         "visual_description": "White anthropomorphic lion with a thick white mane.",
+        "facial_features": "White lion face, thick white mane, visible muzzle and mouth.",
         "clothing_accessories": "Elegant ivory suit, sunglasses, gold wristwatch and gold accessories.",
+        "color_palette": "White fur and mane, ivory clothing, gold accents.",
+        "body_proportions": "Tall upright anthropomorphic lion.",
         "notes": "Organizational reference only; it does not guarantee generated-video identity consistency.",
     },
     {
         "template_id": "doberman-chauffeur",
         "name": "Doberman chauffeur",
+        "character_type": "anthropomorphic",
         "visual_description": "Black anthropomorphic Doberman.",
+        "facial_features": "Black Doberman face with long muzzle and upright ears.",
         "clothing_accessories": "Professional chauffeur uniform and sunglasses.",
+        "color_palette": "Black and tan fur with a dark chauffeur uniform.",
+        "body_proportions": "Upright athletic anthropomorphic dog.",
         "notes": "Organizational reference only; it does not guarantee generated-video identity consistency.",
     },
 ]
@@ -230,6 +242,17 @@ def _validate_draft_media(draft: TimelineProjectDraft) -> None:
                 end = clip.trim_end_seconds if clip.trim_end_seconds is not None else record.duration_seconds
                 if clip.trim_start_seconds >= record.duration_seconds or end > record.duration_seconds + 0.001:
                     raise TimelineMediaError("A clip trim range exceeds its source duration.")
+        if clip.character_reference_id:
+            if clip.character_reference_id not in draft.character_reference_ids:
+                raise TimelineMediaError("Approved character media must reference a character attached to the project.")
+            try:
+                _characters.require_current_approval(
+                    clip.character_reference_id, clip.character_approval_id, clip.media_id
+                )
+            except CharacterReferenceError as exc:
+                raise TimelineMediaError(
+                    "Timeline character media requires a current explicit manual approval."
+                ) from exc
         if clip.logo_media_id:
             _logo_path, logo = _media.media_path(clip.logo_media_id)
             if logo.kind not in {TimelineMediaKind.LOGO, TimelineMediaKind.IMAGE}:
@@ -291,6 +314,7 @@ async def timeline_capabilities(request: Request) -> dict[str, object]:
         "schema_version": "1.0",
         "advertisement_schema_version": "1.1",
         "professional_editor_schema_version": "1.2",
+        "character_reference_schema_version": "1.1",
         "export_profiles": {
             profile.value: {"width": dimensions[0], "height": dimensions[1], "frame_rate": 30}
             for profile, dimensions in PROFILE_DIMENSIONS.items()
@@ -298,7 +322,7 @@ async def timeline_capabilities(request: Request) -> dict[str, object]:
         "generated_job_ids": _generated_job_ids(),
         "max_media_bytes": {kind.value: limit for kind, limit in MAX_MEDIA_BYTES.items()},
         "transition_presets": ["cut", "crossfade", "fade_black", "fade_white", "dissolve", "slide_left", "slide_right", "zoom"],
-        "professional_features": ["waveforms", "audio_ducking", "rendered_preview", "local_lut", "undo_redo"],
+        "professional_features": ["waveforms", "audio_ducking", "rendered_preview", "local_lut", "undo_redo", "manual_character_approval"],
         "limitations": [
             "One local export runs at a time.",
             "Browser preview approximates voice/music mixing; rendered preview is export-accurate.",
@@ -366,6 +390,26 @@ async def update_character_reference(
     try:
         _validate_character_images(draft)
         return _characters.update(reference_id, draft)
+    except TimelineMediaError as exc:
+        raise _media_http_error(exc) from exc
+    except CharacterReferenceError as exc:
+        raise _character_http_error(exc) from exc
+
+
+@router.post(
+    "/characters/{reference_id}/approvals",
+    response_model=CharacterReferenceRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+async def approve_character_media(
+    request: Request, reference_id: str, draft: CharacterMediaApprovalDraft
+) -> CharacterReferenceRecord:
+    _require_local(request)
+    try:
+        _path, media = _media.media_path(draft.media_id)
+        if media.kind != TimelineMediaKind.CLIP:
+            raise TimelineMediaError("Character media approval requires a validated MP4 timeline clip.")
+        return _characters.approve_media(reference_id, draft)
     except TimelineMediaError as exc:
         raise _media_http_error(exc) from exc
     except CharacterReferenceError as exc:
